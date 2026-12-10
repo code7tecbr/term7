@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { canDeliver, claudeState } from "../lib/api";
-import { accountLabel, sortAgents, STATE_LABEL, type CardState, type Peek } from "../lib/overview";
-import type { Agent } from "../lib/pty";
-import { readScreen } from "../lib/screens";
+import { accountLabel, claudeSessionSteps, relayToAgent, sortAgents, STATE_LABEL, type CardState, type Peek } from "../lib/overview";
+import { claudeAgentSteps, type Agent, type AgentStep } from "../lib/pty";
 import { dictationSink } from "../state/dictation";
 import type { Tab } from "../state/tabs";
+import StepItems from "./StepItems.vue";
 
-/** Card aberto na visão geral: a tela do terminal ao vivo, só pra ler, e um atalho pra aba. */
+/**
+ * Card aberto na visão geral: a conversa da sessão (ou de um subagente dela), lida do
+ * histórico do Claude, com resposta digitada ou ditada e o atalho pra aba.
+ */
 const props = defineProps<{
   tab: Tab;
   title: string;
@@ -20,47 +23,78 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; go: []; send: [text: string]; voice: [] }>();
 
-const SCREEN_LINES = 80;
-const lines = ref<string[]>([]);
-const screen = ref<HTMLPreElement>();
+const steps = ref<AgentStep[]>([]);
+const loaded = ref(false);
+const list = ref<HTMLDivElement>();
 const reply = ref("");
 /** Lista de agentes fechada por padrão, como o menu da barra de cima. */
 const agentsOpen = ref(false);
+/** Subagente aberto no lugar da conversa da sessão. */
+const viewAgent = ref<string | null>(null);
+const agent = computed(() => props.agents.find((a) => a.id === viewAgent.value) ?? null);
 const running = computed(() => props.agents.filter((a) => a.status === "running").length);
 const AGENT_LABEL = { running: "rodando", done: "terminou", stalled: "parado" } as const;
 
 const state = computed(() => claudeState(props.tab) as CardState);
-// Esperando permissão, o texto cairia no menu do pedido: aí só indo pra aba.
+// A resposta (inclusive a de um subagente) vai pela sessão: só com ela parada.
 const canReply = computed(() => canDeliver(state.value));
 const account = computed(() => accountLabel(props.peek?.config_dir ?? null));
 const clock = computed(() => `${Math.floor(props.voiceSecs / 60)}:${String(props.voiceSecs % 60).padStart(2, "0")}`);
-const placeholder = computed(() =>
-  canReply.value
-    ? "Responder pro Claude desta aba…"
-    : state.value === "waiting"
-      ? "Pedido de permissão aberto: responda na aba"
-      : "O Claude está trabalhando: dá pra escrever e mandar quando ele parar",
-);
+const placeholder = computed(() => {
+  if (state.value === "waiting") return "Pedido de permissão aberto: responda na aba";
+  const who = agent.value ? "pro subagente (vai pela sessão dele)" : "pro Claude desta aba";
+  return canReply.value ? `Responder ${who}…` : "O Claude está trabalhando: dá pra escrever e mandar quando ele parar";
+});
 
-async function refresh() {
+/** O que está acontecendo agora, como a linha piscando do terminal. */
+const live = computed(() => {
+  const busy = agent.value ? agent.value.status === "running" : state.value === "working";
+  if (!busy) return null;
+  const last = steps.value[steps.value.length - 1];
+  return last?.kind === "tool" && last.result === null ? `${last.name}: ${last.summary}` : "Pensando…";
+});
+
+/** Quem rolou pra cima está lendo: a conversa só acompanha o fim se já estava lá. */
+let follow = true;
+let loadSeq = 0;
+async function load() {
   if (props.pty === undefined) return;
-  const next = readScreen(props.pty, SCREEN_LINES);
-  if (!next || next.join("\n") === lines.value.join("\n")) return;
-  const el = screen.value;
-  // Só acompanha o fim se o usuário não rolou pra cima pra ler.
-  const atEnd = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-  lines.value = next;
-  if (atEnd) {
+  const seq = ++loadSeq;
+  const id = viewAgent.value;
+  const next = await (id ? claudeAgentSteps(props.pty, id) : claudeSessionSteps(props.pty)).catch(() => null);
+  // Trocou de conversa enquanto lia: a resposta é da anterior.
+  if (!next || seq !== loadSeq) return;
+  loaded.value = true;
+  if (JSON.stringify(next) === JSON.stringify(steps.value)) return;
+  steps.value = next;
+  if (follow) {
     await nextTick();
-    el?.scrollTo({ top: el.scrollHeight });
+    list.value?.scrollTo({ top: list.value.scrollHeight });
   }
 }
-const timer = setInterval(refresh, 500);
+const timer = setInterval(load, 2000);
+
+function onScroll() {
+  const el = list.value!;
+  follow = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+}
+
+watch(viewAgent, () => {
+  steps.value = [];
+  loaded.value = false;
+  follow = true;
+  load();
+});
+
+function openAgent(id: string | null) {
+  viewAgent.value = id;
+  agentsOpen.value = false;
+}
 
 function send() {
   const text = reply.value.trim();
   if (!text || !canReply.value) return;
-  emit("send", text);
+  emit("send", agent.value ? relayToAgent(agent.value, text) : text);
   reply.value = "";
 }
 
@@ -74,7 +108,7 @@ const sink = {
 };
 
 onMounted(() => {
-  refresh();
+  load();
   dictationSink.value = sink;
 });
 onBeforeUnmount(() => {
@@ -88,13 +122,14 @@ onBeforeUnmount(() => {
     <div class="popup" role="dialog" :aria-label="title">
       <header @mousedown.prevent>
         <span class="name">{{ title }}</span>
+        <span v-if="peek?.role" class="account role">{{ peek.role }}</span>
         <span v-if="account" class="account" title="Conta do Claude (pasta de config)">{{ account }}</span>
         <span class="state" :class="state">{{ STATE_LABEL[state] }}{{ since }}</span>
         <button
           v-if="agents.length"
           class="agents-toggle"
           :class="{ open: agentsOpen }"
-          title="Subagentes do Claude desta aba"
+          title="Subagentes do Claude desta aba: clique num pra ler a conversa dele"
           @click="agentsOpen = !agentsOpen"
         >
           <span>Agentes</span>
@@ -107,14 +142,35 @@ onBeforeUnmount(() => {
         </button>
       </header>
 
-      <pre ref="screen" class="screen">{{ lines.join("\n") || "A tela desta aba ainda não está disponível." }}</pre>
-
       <ul v-if="agentsOpen && agents.length" class="agents">
-        <li v-for="a in sortAgents(agents)" :key="a.id" class="agent" :class="a.status" :title="a.description">
+        <li
+          v-for="a in sortAgents(agents)"
+          :key="a.id"
+          class="agent"
+          :class="[a.status, { on: a.id === viewAgent }]"
+          :title="a.description"
+          @click="openAgent(a.id)"
+        >
           <span class="dot" /><span class="desc">{{ a.description || a.kind }}</span>
           <span class="muted">{{ a.kind }} · {{ AGENT_LABEL[a.status] }}<template v-if="a.status === 'running' && a.last_tool"> · usando {{ a.last_tool }}</template></span>
         </li>
       </ul>
+
+      <div v-if="agent" class="crumb" @mousedown.prevent>
+        <button class="back" title="Volta pra conversa da sessão" @click="openAgent(null)">← Sessão</button>
+        <span class="dot" :class="agent.status" />
+        <span class="desc" :title="agent.description">{{ agent.description || agent.kind }}</span>
+        <span class="muted">{{ agent.kind }} · {{ AGENT_LABEL[agent.status] }}</span>
+      </div>
+
+      <div ref="list" class="conversation" @scroll="onScroll">
+        <p v-if="!steps.length" class="empty">{{ loaded ? "Nada registrado ainda." : "Lendo a conversa…" }}</p>
+        <StepItems :steps="steps" :prompt-label="agent ? 'Pedido' : 'Você'" />
+      </div>
+      <div v-if="live" class="live" :title="live">
+        <span class="spark" />
+        <span class="what">{{ live }}</span>
+      </div>
 
       <footer>
         <button
@@ -209,17 +265,91 @@ header {
   background: var(--hover);
   color: var(--fg);
 }
-.screen {
+.conversation {
+  display: flex;
   flex: 1;
-  margin: 0;
-  padding: 10px 14px;
-  overflow: auto;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px;
+  overflow-x: hidden;
+  overflow-y: auto;
   background: var(--bg);
+  font-size: 13px;
+}
+.empty {
+  margin: auto;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+.live {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border);
+  color: var(--claude);
+  font-size: 12px;
+}
+.live .what {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.spark {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--claude);
+  animation: blink 1s ease-in-out infinite;
+}
+.crumb {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.crumb .desc {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.crumb .muted {
+  flex-shrink: 0;
+}
+.crumb .dot.running {
+  background: var(--claude);
+}
+.crumb .dot.done {
+  background: var(--green);
+}
+.crumb .dot.stalled {
+  background: var(--red);
+}
+.back {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: none;
   color: var(--fg);
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.35;
-  white-space: pre;
+  font: inherit;
+  cursor: pointer;
+}
+.back:hover {
+  background: var(--hover);
+}
+.account.role {
+  border-color: color-mix(in srgb, var(--purple) 50%, transparent);
+  color: var(--purple);
+}
+.agent:hover,
+.agent.on {
+  background: var(--hover);
 }
 .agents-toggle {
   display: flex;
@@ -269,7 +399,9 @@ header {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 0;
+  padding: 3px 6px;
+  border-radius: 5px;
+  cursor: pointer;
   white-space: nowrap;
 }
 .desc {
