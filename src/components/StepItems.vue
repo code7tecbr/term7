@@ -26,6 +26,11 @@ function toggle(i: number) {
       <!-- eslint-disable-next-line vue/no-v-html -- sanitizado com DOMPurify -->
       <div class="text markdown" @click="onLinkClick" v-html="md(s.text)" />
     </div>
+    <div v-else-if="s.kind === 'message'" class="prompt message">
+      <span class="label">De {{ s.from }}</span>
+      <!-- eslint-disable-next-line vue/no-v-html -- sanitizado com DOMPurify -->
+      <div class="text markdown" @click="onLinkClick" v-html="md(s.text)" />
+    </div>
     <!-- eslint-disable-next-line vue/no-v-html -- sanitizado com DOMPurify -->
     <div v-else-if="s.kind === 'text'" class="text markdown say" @click="onLinkClick" v-html="md(s.text)" />
     <div v-else class="tool" :class="{ error: s.error, pending: s.result === null }">
@@ -127,6 +132,10 @@ function toggle(i: number) {
   border-left: 2px solid var(--claude);
   border-radius: 4px;
   background: var(--bg-elevated);
+}
+/* Mensagem de outra sessão (orquestrador, coordenador): mesma caixa do pedido, outra cor. */
+.message {
+  border-left-color: var(--purple);
 }
 .prompt .markdown :deep(code),
 .prompt .markdown :deep(pre) {

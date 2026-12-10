@@ -54,6 +54,7 @@ pub fn run() {
             usage::claude_usage_setup,
             suggest::claude_suggestions,
             overview::claude_peek,
+            overview::claude_session_steps,
             agents::claude_agents,
             agents::claude_agent_steps,
             tasks::claude_tasks,

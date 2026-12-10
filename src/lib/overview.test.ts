@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Group, Tab } from "../state/tabs";
-import { accountLabel, childAgents, elapsed, noteState, sections, sortAgents, stateSince } from "./overview";
+import { accountLabel, elapsed, noteState, orchestrations, relayToAgent, runningAgents, sections, sortAgents, stateSince, type Peek, type PeerMsg } from "./overview";
 import type { Agent } from "./pty";
 
 const tab = (id: number, fields: Partial<Tab> = {}) => ({ id, process: "claude", claude: null, groupId: null, ...fields }) as Tab;
@@ -41,8 +41,14 @@ describe("agentes", () => {
     agent("parado", "stalled", "2026-11-18T11:59:00Z"),
   ];
 
-  it("embaixo do card ficam só os que estão rodando", () => {
-    expect(childAgents(list).map((a) => a.id)).toEqual(["rodando"]);
+  it("o card conta só os que estão rodando", () => {
+    expect(runningAgents(list)).toBe(1);
+  });
+
+  it("resposta pra um subagente vai pela sessão dona dele", () => {
+    expect(relayToAgent({ id: "a1", description: "Implementa o PR 1", kind: "dev" }, "pode commitar")).toBe(
+      'Pro subagente "Implementa o PR 1" (id a1), repasse pelo SendMessage, sem mudar nada: pode commitar',
+    );
   });
 
   it("no popup, rodando primeiro e depois os mais recentes", () => {
@@ -65,5 +71,60 @@ describe("tempo no estado", () => {
     expect(elapsed(45_000)).toBe("45s");
     expect(elapsed(3 * 60_000)).toBe("3min");
     expect(elapsed(62 * 60_000)).toBe("1h 2min");
+  });
+});
+
+describe("orchestrations", () => {
+  const now = Date.parse("2026-12-10T15:00:00Z");
+  const sock = (pid: number) => `uds:/run/user/1000/cc-socks/${pid}.sock`;
+  const msg = (out: boolean, peer: string, summary: string, at = "2026-12-10T14:50:00Z"): PeerMsg => ({ out, peer, peer_name: null, summary, at });
+  const peek = (pid: number, fields: Partial<Peek> = {}): Peek => ({
+    pid,
+    name: null,
+    socket: sock(pid),
+    config_dir: null,
+    role: null,
+    activity: null,
+    messages: [],
+    ...fields,
+  });
+
+  it("monta a árvore pelo orquestrador declarado e liga pelo socket ou pelo nome", () => {
+    const tabs = [tab(1), tab(2), tab(3), tab(4)];
+    const peeks = new Map<number, Peek | null>([
+      [1, peek(100, { name: "f1", messages: [msg(true, "orq-b7", "PR 1: commit feito", "2026-12-10T14:55:00Z")] })],
+      [2, peek(200, { name: "orq-b7", role: "orquestrador", messages: [msg(true, sock(100), "Passar trabalho", "2026-12-10T14:40:00Z"), msg(true, sock(300), "Status?")] })],
+      [3, peek(300)],
+      [4, peek(400)],
+    ]);
+    const { blocks, loose } = orchestrations(tabs, peeks, now);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].root.id).toBe(2);
+    expect(blocks[0].children.map((c) => [c.tab.id, c.link?.summary, c.link?.down])).toEqual([
+      [1, "PR 1: commit feito", false],
+      [3, "Status?", true],
+    ]);
+    expect(loose.map((t) => t.id)).toEqual([4]);
+  });
+
+  it("sem orquestrador declarado, a raiz é quem fala com mais sessões", () => {
+    const tabs = [tab(1), tab(2), tab(3)];
+    const peeks = new Map<number, Peek | null>([
+      [1, peek(100)],
+      [2, peek(200, { messages: [msg(true, sock(100), "a"), msg(true, sock(300), "b")] })],
+      [3, peek(300)],
+    ]);
+    expect(orchestrations(tabs, peeks, now).blocks[0].root.id).toBe(2);
+  });
+
+  it("conversa velha ou com sessão que não está aberta não liga nada", () => {
+    const tabs = [tab(1), tab(2)];
+    const peeks = new Map<number, Peek | null>([
+      [1, peek(100, { messages: [msg(true, sock(200), "ontem", "2026-12-08T10:00:00Z"), msg(true, sock(999), "fechada")] })],
+      [2, peek(200)],
+    ]);
+    const { blocks, loose } = orchestrations(tabs, peeks, now);
+    expect(blocks).toEqual([]);
+    expect(loose.map((t) => t.id)).toEqual([1, 2]);
   });
 });
