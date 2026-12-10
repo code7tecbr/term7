@@ -1,12 +1,26 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { claudeState } from "../lib/api";
-import { accountLabel, childAgents, claudePeek, elapsed, sections, STATE_LABEL, stateSince, type CardState, type Peek } from "../lib/overview";
+import {
+  accountLabel,
+  claudePeek,
+  elapsed,
+  orchestrations,
+  runningAgents,
+  sections,
+  stateSince,
+  type CardState,
+  type Peek,
+} from "../lib/overview";
 import { claudeAgents, type Agent } from "../lib/pty";
 import type { Group, Tab } from "../state/tabs";
+import OverviewCard from "./OverviewCard.vue";
 import OverviewPopup from "./OverviewPopup.vue";
 
-/** Visão geral: um card por aba com Claude, por grupo, com os subagentes pendurados. */
+/**
+ * Visão geral: as orquestrações em árvore no topo (quem conversa com quem, pelas mensagens
+ * entre sessões) e as outras abas com Claude por grupo.
+ */
 const props = defineProps<{
   tabs: Tab[];
   groups: Group[];
@@ -23,7 +37,10 @@ const agents = reactive(new Map<number, Agent[]>());
 const selected = ref<number | null>(null);
 const now = ref(Date.now());
 
-const view = computed(() => sections(props.tabs, props.groups));
+const claudeTabs = computed(() => props.tabs.filter((t) => claudeState(t) !== null));
+const others = computed(() => props.tabs.length - claudeTabs.value.length);
+const tree = computed(() => orchestrations(props.tabs, peeks, now.value));
+const groupView = computed(() => sections(tree.value.loose, props.groups).sections);
 const selectedTab = computed(() => props.tabs.find((t) => t.id === selected.value) ?? null);
 // Só vale mostrar a conta quando tem Claude de mais de uma.
 const manyAccounts = computed(() => new Set([...peeks.values()].map((p) => p?.config_dir ?? null)).size > 1);
@@ -35,11 +52,23 @@ function since(tab: Tab) {
   return at === null ? "" : ` há ${elapsed(now.value - at)}`;
 }
 
-function activityLine(tab: Tab) {
-  const a = peeks.get(tab.id)?.activity;
-  if (!a) return "";
-  return a.kind === "text" ? a.text.split("\n").find((l) => l.trim()) ?? "" : `${a.name}${a.detail ? ` · ${a.detail}` : ""}`;
+/** Props do card de uma aba. */
+function card(tab: Tab) {
+  const peek = peeks.get(tab.id) ?? null;
+  return {
+    name: props.title(tab),
+    state: state(tab),
+    since: since(tab),
+    activity: peek?.activity ?? null,
+    account: manyAccounts.value ? accountLabel(peek?.config_dir ?? null) : null,
+    role: peek?.role ?? null,
+    running: runningAgents(agents.get(tab.id) ?? []),
+    color: tab.color,
+  };
 }
+
+/** Mensagem que acabou de passar pela linha: ela pisca pra chamar o olho. */
+const fresh = (at: number) => now.value - at < 20_000;
 
 let busy = false;
 async function poll() {
@@ -47,22 +76,20 @@ async function poll() {
   busy = true;
   try {
     await Promise.all(
-      view.value.sections
-        .flatMap((s) => s.tabs)
-        .map(async (tab) => {
-          const pty = props.ptyOf(tab);
-          if (pty === undefined) return;
-          const [peek, list] = await Promise.all([claudePeek(pty).catch(() => null), claudeAgents(pty).catch(() => [])]);
-          peeks.set(tab.id, peek);
-          agents.set(tab.id, list);
-        }),
+      claudeTabs.value.map(async (tab) => {
+        const pty = props.ptyOf(tab);
+        if (pty === undefined) return;
+        const [peek, list] = await Promise.all([claudePeek(pty).catch(() => null), claudeAgents(pty).catch(() => [])]);
+        peeks.set(tab.id, peek);
+        agents.set(tab.id, list);
+      }),
     );
   } finally {
     busy = false;
   }
 }
 
-// Ritmo de polling só enquanto a tela está aberta: fechada, nada roda.
+// Polling só enquanto a tela está aberta: fechada, nada roda.
 const pollTimer = setInterval(poll, 2500);
 const clock = setInterval(() => (now.value = Date.now()), 1000);
 
@@ -91,7 +118,7 @@ onBeforeUnmount(() => {
     <header @mousedown.prevent>
       <span class="title">Visão geral</span>
       <span class="muted">
-        {{ view.sections.reduce((n, s) => n + s.tabs.length, 0) }} com Claude<template v-if="view.others"> · +{{ view.others }} {{ view.others === 1 ? "terminal" : "terminais" }}</template>
+        {{ claudeTabs.length }} com Claude<template v-if="others"> · +{{ others }} {{ others === 1 ? "terminal" : "terminais" }}</template>
       </span>
       <button class="close" title="Fechar (Esc ou Ctrl+Shift+O)" @click="emit('close')">
         <svg viewBox="0 0 16 16" width="13" height="13"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
@@ -99,31 +126,39 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="scroll">
-      <p v-if="!view.sections.length" class="empty">Nenhuma aba com o Claude aberto agora.</p>
-      <section
-        v-for="s in view.sections"
-        :key="s.group?.id ?? 'soltas'"
-        :style="{ '--group': s.group?.color ?? 'var(--border)' }"
-      >
+      <p v-if="!claudeTabs.length" class="empty">Nenhuma aba com o Claude aberto agora.</p>
+
+      <section v-for="b in tree.blocks" :key="b.root.id" class="orch">
+        <h3>Orquestração · {{ b.children.length + 1 }} sessões</h3>
+        <div class="root-row">
+          <div class="slot">
+            <OverviewCard v-bind="card(b.root)" @open="selected = b.root.id" />
+          </div>
+        </div>
+        <div class="kids">
+          <div v-for="c in b.children" :key="c.tab.id" class="kid">
+            <div
+              class="link"
+              :class="{ fresh: c.link && fresh(c.link.at), none: !c.link }"
+              :title="c.link ? `${c.link.down ? 'Orquestrador → sessão' : 'Sessão → orquestrador'}: ${c.link.summary}` : ''"
+            >
+              <template v-if="c.link">
+                <span class="arrow">{{ c.link.down ? "↓" : "↑" }}</span>
+                <span class="summary">{{ c.link.summary || "(sem resumo)" }}</span>
+                <span class="ago">{{ elapsed(now - c.link.at) }}</span>
+              </template>
+            </div>
+            <div class="slot">
+              <OverviewCard v-bind="card(c.tab)" @open="selected = c.tab.id" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section v-for="s in groupView" :key="s.group?.id ?? 'soltas'" :style="{ '--group': s.group?.color ?? 'var(--border)' }">
         <h3>{{ s.group?.name ?? "Sem grupo" }}</h3>
         <div class="cards">
-          <div v-for="tab in s.tabs" :key="tab.id" class="node">
-            <button class="card" :class="state(tab)" :style="tab.color ? { '--tab': tab.color } : {}" @click="selected = tab.id">
-              <span class="name">{{ title(tab) }}</span>
-              <span class="state">
-                <span class="dot" />{{ STATE_LABEL[state(tab)] }}{{ since(tab) }}
-                <span v-if="manyAccounts && accountLabel(peeks.get(tab.id)?.config_dir ?? null)" class="account">
-                  {{ accountLabel(peeks.get(tab.id)?.config_dir ?? null) }}
-                </span>
-              </span>
-              <span class="activity" :title="activityLine(tab)">{{ activityLine(tab) || " " }}</span>
-            </button>
-            <ul v-if="childAgents(agents.get(tab.id) ?? []).length" class="children">
-              <li v-for="a in childAgents(agents.get(tab.id) ?? [])" :key="a.id" :class="a.status" :title="a.description">
-                <span class="dot" />{{ a.description || a.kind }}
-              </li>
-            </ul>
-          </div>
+          <OverviewCard v-for="tab in s.tabs" :key="tab.id" v-bind="card(tab)" @open="selected = tab.id" />
         </div>
       </section>
     </div>
@@ -137,11 +172,11 @@ onBeforeUnmount(() => {
       :peek="peeks.get(selectedTab.id) ?? null"
       :agents="agents.get(selectedTab.id) ?? []"
       :since="since(selectedTab)"
+      :voice="voice"
+      :voice-secs="voiceSecs"
       @close="selected = null"
       @go="emit('go', selectedTab.id)"
       @send="(text) => emit('send', selectedTab!.id, text)"
-      :voice="voice"
-      :voice-secs="voiceSecs"
       @voice="emit('voice')"
     />
   </div>
@@ -201,7 +236,7 @@ section {
   margin-bottom: 18px;
   padding: 10px 14px 14px;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--group);
+  border-left: 3px solid var(--group, var(--border));
   border-radius: 8px;
 }
 h3 {
@@ -213,122 +248,124 @@ h3 {
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 14px;
-  align-items: start;
+  gap: 12px;
 }
-.card {
-  --tone: var(--fg-muted);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+
+/* Orquestração: o orquestrador em cima e as sessões embaixo, ligadas como num organograma. */
+.orch {
+  --line: color-mix(in srgb, var(--purple) 45%, var(--border));
+  --group: var(--purple);
+  overflow-x: auto;
+}
+.slot {
   width: 100%;
-  padding: 9px 11px;
-  border: 1px solid var(--border);
-  border-top: 2px solid var(--tab, var(--border));
-  border-radius: 7px;
-  background: var(--bg-elevated);
-  color: var(--fg);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
+  max-width: 300px;
+  min-width: 210px;
 }
-.card:hover,
-.card:focus-visible {
-  border-color: var(--tone);
-  outline: none;
-}
-.card.working {
-  --tone: var(--claude);
-}
-.card.waiting {
-  --tone: var(--yellow);
-  animation: pulse 1.6s ease-in-out infinite;
-}
-.card.done {
-  --tone: var(--green);
-}
-@keyframes pulse {
-  50% {
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--yellow) 30%, transparent);
-  }
-}
-.name {
-  overflow: hidden;
-  font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.state {
+.root-row {
+  position: relative;
   display: flex;
+  justify-content: center;
+  padding-bottom: 14px;
+}
+/* Haste que desce do orquestrador até a linha horizontal. */
+.root-row::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  height: 14px;
+  border-left: 1px solid var(--line);
+}
+.kids {
+  display: flex;
+  justify-content: center;
+}
+.kid {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
-  color: var(--tone);
-  font-size: 12px;
+  min-width: 230px;
+  max-width: 340px;
+  padding: 0 8px;
 }
-.dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
+/* Linha horizontal: cada filho desenha a sua metade, e as pontas ficam sem. */
+.kid::before,
+.kid::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  width: 50%;
+  border-top: 1px solid var(--line);
 }
-.working .state .dot,
-.children .running .dot {
-  animation: blink 1s ease-in-out infinite;
+.kid::before {
+  left: 0;
 }
-@keyframes blink {
-  50% {
-    opacity: 0.3;
-  }
+.kid::after {
+  right: 0;
 }
-.account {
-  margin-left: auto;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  color: var(--fg-muted);
-  font-size: 11px;
+.kid:first-child::before,
+.kid:last-child::after {
+  border-top: 0;
 }
-.activity {
-  overflow: hidden;
-  color: var(--fg-muted);
-  font-size: 12px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.kid:only-child::before,
+.kid:only-child::after {
+  border-top: 0;
 }
-/* Subagentes como filhos: uma linha descendo do card e um traço até cada um. */
-.children {
-  margin: 0 0 0 14px;
-  padding: 6px 0 0 0;
-  list-style: none;
-  border-left: 1px solid var(--border);
-}
-.children li {
+/* A haste até o card leva a última mensagem trocada. */
+.link {
   position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 0 0 12px;
-  overflow: hidden;
+  width: 100%;
+  height: 34px;
+  padding: 0 4px;
   color: var(--fg-muted);
-  font-size: 12px;
+  font-size: 11.5px;
+}
+.link::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  border-left: 1px solid var(--line);
+  z-index: 0;
+}
+.link > * {
+  position: relative;
+  z-index: 1;
+  background: var(--bg);
+}
+.link.none::before {
+  border-left-style: dashed;
+}
+.arrow {
+  flex-shrink: 0;
+  color: var(--purple);
+  font-weight: 600;
+}
+.summary {
+  min-width: 0;
+  overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.children li::before {
-  content: "";
-  position: absolute;
-  left: -12px;
-  width: 9px;
-  border-top: 1px solid var(--border);
+.ago {
+  flex-shrink: 0;
+  margin-left: auto;
 }
-.children .running {
-  color: var(--claude);
+.link.fresh .summary,
+.link.fresh .arrow {
+  color: var(--fg);
+  animation: flash 1.2s ease-in-out 3;
 }
-.children .done .dot {
-  background: var(--green);
-}
-.children .stalled .dot {
-  background: var(--red);
+@keyframes flash {
+  50% {
+    color: var(--purple);
+  }
 }
 </style>

@@ -185,6 +185,8 @@ pub enum Step {
     /// O pedido que o agente recebeu (no chat, cada mensagem do usuário).
     Prompt { text: String },
     Text { text: String },
+    /// Mensagem que chegou de outra sessão do Claude (o orquestrador, um coordenador).
+    Message { from: String, text: String },
     Tool {
         name: String,
         /// O essencial do pedido: a descrição do comando, o arquivo, o padrão buscado.
@@ -236,6 +238,12 @@ fn tool_summary(name: &str, input: &Value, cwd: &str) -> (String, Option<String>
             return (clip(desc, 600), command);
         }
         return (command.unwrap_or_default(), None);
+    }
+    if name == "SendMessage" {
+        let to = field("to").map(crate::overview::peer_label).unwrap_or_default();
+        let message = field("message").unwrap_or("");
+        let about = field("summary").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| message.lines().next().unwrap_or(""));
+        return (clip(&format!("→ {to}: {about}"), 600), (!message.trim().is_empty()).then(|| clip(message, 4000)));
     }
     let main = match name {
         "Read" | "Edit" | "Write" | "NotebookEdit" => field("file_path").or(field("notebook_path")),
@@ -296,7 +304,10 @@ pub(crate) fn steps(jsonl: &str) -> Vec<Step> {
             Some("user") => {
                 // Mensagens geradas pelo Claude (resumo de compactação, saída de comando) não são do usuário.
                 let meta = d.get("isMeta").and_then(Value::as_bool).unwrap_or(false) || d.get("isCompactSummary").and_then(Value::as_bool).unwrap_or(false);
-                if let Some(text) = user_text(content).filter(|_| !meta) {
+                if let Some(peer) = content.as_str().and_then(crate::overview::peer_message) {
+                    let from = peer.name.unwrap_or_else(|| crate::overview::peer_label(&peer.from));
+                    out.push(Step::Message { from, text: clip(&peer.body, MAX_TEXT) });
+                } else if let Some(text) = user_text(content).filter(|_| !meta) {
                     out.push(Step::Prompt { text: clip(&text, MAX_TEXT) });
                 }
                 if let Value::Array(items) = content {

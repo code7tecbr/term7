@@ -60,7 +60,7 @@ fn project_slug(cwd: &str) -> String {
     cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-fn session_info(pid: u32, proc: &Proc) -> Option<(PathBuf, Value, String)> {
+pub(crate) fn session_info(pid: u32, proc: &Proc) -> Option<(PathBuf, Value, String)> {
     let config = config_dir(&proc.env)?;
     let info: Value = serde_json::from_str(&std::fs::read_to_string(config.join(format!("sessions/{pid}.json"))).ok()?).ok()?;
     let id = info.get("sessionId")?.as_str()?.to_string();
